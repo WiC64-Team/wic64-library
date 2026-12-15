@@ -1,3 +1,11 @@
+## Version 1.3.0
+
+- Added new command id constant WIC64_GET_AUTH ($33)
+- Documented user authentication with `%auth` and WIC64_GET_AUTH
+  - Requires firmware 2.2.0 or later
+- Documented the optional maximum for WIC64_TCP_READ (two byte payload)
+  - Requires firmware 2.2.0 or later, older versions ignore the maximum
+
 ## Version 1.2.0
 
 - Added the assembly time option `wic64_include_response_limit` and the macro
