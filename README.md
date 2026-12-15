@@ -872,6 +872,10 @@ See `examples/09-response-limit`, which also tests these cases.
   bcs timeout_or_too_large
 ```
 
+The data of a refused response is lost. For
+[`WIC64_TCP_READ`](#WIC64_TCP_READ), limit the read itself with its optional
+maximum instead.
+
 A limit of $0000 turns the check off again. The low level functions
 [`wic64_receive_header`](#wic64_receive_header) and
 [`wic64_receive`](#wic64_receive) are not affected.
@@ -1013,6 +1017,10 @@ If the url begins with `!` or contains the string `%ser`, the respective
 string(s) will be replaced by the server string configured via
 [`WIC64_SET_SERVER`](#WIC64_SET_SERVER).
 
+If the url contains the string `%auth`, this string will be replaced by a
+short-lived assertion that lets the server authenticate the wic64.net user, see
+[User authentication](#user-authentication). Requires firmware 2.2.0 or later.
+
 The length of the resulting URL must not exceed 2000 characters, as various
 servers restrict the total length of an URL. See
 https://stackoverflow.com/a/417184 for the rationale behind this limit.
@@ -1027,6 +1035,8 @@ https://stackoverflow.com/a/417184 for the rationale behind this limit.
 |CLIENT_ERROR|No URL specified|
 |CLIENT_ERROR|URL too long (max 2000 bytes)|
 |CLIENT_ERROR|Malformed URL|
+|CLIENT_ERROR|No auth key, please log in at wic64.net|
+|CLIENT_ERROR|Time not synchronized yet|
 |INTERNAL_ERROR|Failed to create HTTP client|
 |NETWORK_ERROR|Failed to open connection|
 |NETWORK_ERROR|Failed to follow redirect|
@@ -1081,6 +1091,8 @@ performing the request.
 |CLIENT_ERROR|No URL specified|
 |CLIENT_ERROR|URL too long (max 2000 bytes)|
 |CLIENT_ERROR|Malformed URL|
+|CLIENT_ERROR|No auth key, please log in at wic64.net|
+|CLIENT_ERROR|Time not synchronized yet|
 |INTERNAL_ERROR|Failed to create HTTP client|
 |NETWORK_ERROR|Failed to open connection|
 |NETWORK_ERROR|Failed to follow redirect|
@@ -1200,8 +1212,42 @@ connection as an unsigned 16-bit little-endian value.
 
 `!byte "R", WIC64_TCP_READ, $00, $00`
 
+`!byte "R", WIC64_TCP_READ, $02, $00, <max-l>, <max-h>`
+
 Reads the currently available data from the TCP connection previously opened by
 [`WIC64_TCP_OPEN`](#WIC64_TCP_OPEN).
+
+Without a payload, up to 8192 bytes are returned. With the optional two byte
+payload, at most `<max>` bytes are returned (16-bit little-endian, `$0000`
+means no limit), so that the data can be read into a small buffer. Data beyond
+`<max>` stays on the WiC64 for the next read, nothing is lost.
+
+If a response does not reach the C64 completely (e.g. a timeout), the next
+read returns the same data again, but never more than its own `<max>`.
+
+The limit requires firmware 2.2.0 or later. Older firmware versions ignore
+the payload and return up to 8192 bytes.
+
+Don't use [`wic64_set_response_limit`](#wic64_set_response_limit) to protect
+the buffer for TCP reads: a response that is refused for being too large is
+still taken from the WiC64 and lost.
+
+<details>
+  <summary>Example</summary>
+
+```asm
+    +wic64_execute tcp_read_request, buffer   ; at most 256 bytes
+    bcs timeout
+    bne error
+    ; wic64_response_size holds the number of bytes read
+    ...
+
+tcp_read_request: !byte "R", WIC64_TCP_READ, $02, $00
+tcp_read_max:     !word 256   ; may be changed at runtime, e.g. to the free
+                              ; space of a buffer
+buffer: !fill 256
+```
+</details>
 
 <details>
   <summary>Errors</summary>
@@ -1242,6 +1288,168 @@ Writes the specified `<data>` to the TCP connection previously opened by
 
 Closes the TCP connection previously opened by
 [`WIC64_TCP_OPEN`](#WIC64_TCP_OPEN).
+
+***
+
+### User authentication
+
+Your program and your own server can identify and authenticate the wic64.net
+user of a WiC64, without your server ever receiving a secret that could be
+used anywhere else.
+
+When the user logs in at wic64.net, the WiC64 receives a secret key that never
+leaves the device. On request, the firmware creates an **assertion** from it:
+a 44 character string containing the user id, the MAC address of the WiC64 and
+the current time, signed for the host the request is sent to. Your server
+forwards the assertion to wic64.net, which checks it and returns the user id.
+
+An assertion
+
+- is only valid for the host it was created for, another server can not use it,
+- expires after 60 seconds,
+- can be verified only once. On `replayed` or `expired`, simply request a new
+  one.
+
+The C64 program can never choose the host an assertion is bound to.
+
+User authentication requires firmware 2.2.0 or later.
+
+#### Getting an assertion
+
+- **HTTP:** use `%auth` anywhere in the URL of
+  [`WIC64_HTTP_GET`](#WIC64_HTTP_GET),
+  [`WIC64_HTTP_GET_ENCODED`](#WIC64_HTTP_GET_ENCODED) or
+  [`WIC64_HTTP_POST_URL`](#WIC64_HTTP_POST_URL). The assertion only contains the
+  characters `A-Z a-z 0-9 - _`, so it needs no escaping.
+
+  ```asm
+  !byte "R", WIC64_HTTP_GET, <url_size, >url_size
+  url: !text "https://dev.example/login?a=%auth"
+  url_size = * - url
+  ```
+
+- **TCP:** open a connection with [`WIC64_TCP_OPEN`](#WIC64_TCP_OPEN), get the
+  assertion with [`WIC64_GET_AUTH`](#WIC64_GET_AUTH) and send it to your server
+  with [`WIC64_TCP_WRITE`](#WIC64_TCP_WRITE).
+
+Creating an assertion fails if the user has not logged in at wic64.net, or if
+the WiC64 has not yet set its clock via the internet.
+
+***
+
+#### `WIC64_GET_AUTH`
+
+`!byte "R", WIC64_GET_AUTH, $00, $00`
+
+Returns an assertion bound to the host of the currently open connection, as a
+null-terminated ASCII string. Send it to your server over that connection.
+
+Currently this is the TCP connection opened by
+[`WIC64_TCP_OPEN`](#WIC64_TCP_OPEN).
+
+Requires firmware 2.2.0 or later.
+
+The response will always be 45 bytes in size (44 characters + nullbyte).
+
+<details>
+  <summary>Errors</summary>
+
+|Code|Message |
+|:---|:-------|
+|NETWORK_ERROR|No open connection|
+|CLIENT_ERROR|Invalid host|
+|CLIENT_ERROR|No auth key, please log in at wic64.net|
+|CLIENT_ERROR|Time not synchronized yet|
+
+</details>
+
+***
+
+#### Verifying an assertion on your server
+
+Call the wic64.net verify endpoint with the assertion and **your own hostname**
+(the host name your C64 program connects to, lowercase, without port):
+
+```
+GET https://wic64.net/api/auth/v1/verify?assertion=<assertion>&host=<host>
+```
+
+or
+
+```
+POST https://wic64.net/api/auth/v1/verify
+Content-Type: application/json
+
+{ "assertion": "<assertion>", "host": "<host>" }
+```
+
+The response always has HTTP status 200 (429 when rate limited):
+
+```json
+{ "valid": true, "userid": 1234, "username": "...", "mac": "240ac4123456" }
+```
+
+```json
+{ "valid": false, "reason": "malformed | bad_signature | expired | replayed | unknown_user" }
+```
+
+Example (PHP):
+
+```php
+$url = 'https://wic64.net/api/auth/v1/verify?' . http_build_query([
+    'assertion' => $_GET['a'] ?? '',
+    'host'      => 'dev.example',   // your own hostname, never taken from the request
+]);
+$result = json_decode(file_get_contents($url), true);
+
+if (!empty($result['valid'])) {
+    $userid = $result['userid'];
+    $mac    = $result['mac'];
+    // hand out a token the C64 program sends along (the WiC64 does not handle cookies)
+}
+```
+
+Never trust a user id or MAC address you did not get from the verify endpoint.
+Use the `userid` to identify the user, and the `mac` if you want to bind
+settings to a specific WiC64.
+
+#### Testing with your own server
+
+As long as no host has set a key yet (or after a factory reset of the WiC64),
+the first server that sends these response headers sets the key:
+
+```
+WiC64-Auth-Key: <key>
+WiC64-Auth-User: <userid>
+```
+
+That host is then the only one allowed to change the key, and only via HTTPS.
+For local IP addresses (`10.x.x.x`, `172.16-31.x.x`, `192.168.x.x`,
+`127.x.x.x`, `169.254.x.x`) plain HTTP is accepted as well. This lets you test
+the whole flow with a local server and your own key, checking the assertion
+yourself instead of calling wic64.net.
+
+The assertion is 33 bytes encoded as base64url without padding, all integers
+big-endian:
+
+|Offset|Size|Content|
+|:-----|:---|:------|
+|0|1|Version, `$01`|
+|1|4|User id, signed 32-bit|
+|5|6|MAC address|
+|11|6|Unix time in UTC, milliseconds|
+|17|16|First 16 bytes of HMAC-SHA256 over bytes 0-16 followed by the host, with the key as secret|
+
+```php
+$raw = base64_decode(strtr($assertion, '-_', '+/'), true);
+$userid = unpack('N', substr($raw, 1, 4))[1];
+if ($userid >= 0x80000000) $userid -= 0x100000000;
+$mac   = bin2hex(substr($raw, 5, 6));
+$ts_ms = unpack('J', "\0\0" . substr($raw, 11, 6))[1];
+$valid = hash_equals(
+    substr(hash_hmac('sha256', substr($raw, 0, 17) . 'dev.example', $key, true), 0, 16),
+    substr($raw, 17, 16));
+```
 
 ***
 
